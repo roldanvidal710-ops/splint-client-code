@@ -1,0 +1,12 @@
+{
+  "name": "splint-ai",
+  "main": "worker.js",
+  "compatibility_date": "2026-06-01",
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ALLOWED_ORIGINS": "",
+    "GROQ_MODEL": "openai/gpt-oss-120b"
+  }
+}

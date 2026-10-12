@@ -10,6 +10,8 @@ enabled = true
 ALLOWED_ORIGINS = ""
 ALLOW_LOCALHOST = "true"
 GROQ_MODEL = "openai/gpt-oss-120b"
+FIREBASE_PROJECT_ID = ""
+REQUIRE_VERIFIED_EMAIL = "true"
 
 [[ratelimits]]
 name = "RATE_LIMITER"

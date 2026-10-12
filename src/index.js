@@ -6,6 +6,14 @@ const MAX_OUTPUT_TOKENS = { quick: 4000, full: 6000 };
 const GROQ_TIMEOUT_MS = 30000;
 const RETRY_BUDGET_MS = 12000;
 
+const JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+const KEY_CACHE_MS = 6 * 60 * 60 * 1000;
+const KEY_REFETCH_MIN_MS = 60 * 1000;
+const TOKEN_LEEWAY_SECONDS = 60;
+const MAX_TOKEN_LENGTH = 4096;
+
+let signingKeys = { keys: new Map(), fetchedAt: 0 };
+
 const MODES = ["topic", "code"];
 const LEVELS = ["beginner", "intermediate", "advanced"];
 const DEPTHS = ["quick", "full"];
@@ -129,10 +137,158 @@ function isOriginAllowed(origin, env) {
   return env.ALLOW_LOCALHOST === "true" && isLocalTesting;
 }
 
-async function isRateLimited(request, env) {
+function base64UrlToBytes(value) {
+  const padded = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(Math.ceil(value.length / 4) * 4, "=");
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  return bytes;
+}
+
+function decodeSegment(segment) {
+  return JSON.parse(new TextDecoder().decode(base64UrlToBytes(segment)));
+}
+
+async function loadSigningKeys(force) {
+  const now = Date.now();
+
+  if (!force && signingKeys.keys.size > 0 && now - signingKeys.fetchedAt < KEY_CACHE_MS) {
+    return signingKeys.keys;
+  }
+
+  const response = await fetch(JWKS_URL, { cf: { cacheTtl: 3600, cacheEverything: true } });
+  if (!response.ok) throw new Error("Key request failed with status " + response.status);
+
+  const body = await response.json();
+  const keys = new Map();
+
+  for (const jwk of body.keys || []) {
+    if (jwk.kty !== "RSA" || typeof jwk.kid !== "string") continue;
+
+    keys.set(
+      jwk.kid,
+      await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      )
+    );
+  }
+
+  signingKeys = { keys: keys, fetchedAt: now };
+  return keys;
+}
+
+function claimsAreValid(payload, projectId, now) {
+  if (!payload || typeof payload !== "object") return false;
+
+  const hasAuthTime = payload.auth_time !== undefined;
+
+  return (
+    payload.aud === projectId &&
+    payload.iss === "https://securetoken.google.com/" + projectId &&
+    typeof payload.sub === "string" &&
+    payload.sub.length > 0 &&
+    payload.sub.length <= 128 &&
+    typeof payload.exp === "number" &&
+    payload.exp > now &&
+    typeof payload.iat === "number" &&
+    payload.iat <= now + TOKEN_LEEWAY_SECONDS &&
+    (!hasAuthTime || (typeof payload.auth_time === "number" && payload.auth_time <= now + TOKEN_LEEWAY_SECONDS))
+  );
+}
+
+async function verifyFirebaseToken(token, projectId) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return { reason: "malformed" };
+
+  let header;
+  let payload;
+  let signature;
+
+  try {
+    header = decodeSegment(parts[0]);
+    payload = decodeSegment(parts[1]);
+    signature = base64UrlToBytes(parts[2]);
+  } catch {
+    return { reason: "malformed" };
+  }
+
+  if (!header || header.alg !== "RS256" || typeof header.kid !== "string") {
+    return { reason: "header" };
+  }
+
+  if (!claimsAreValid(payload, projectId, Math.floor(Date.now() / 1000))) {
+    return { reason: "claims" };
+  }
+
+  let keys = await loadSigningKeys(false);
+  let key = keys.get(header.kid);
+
+  if (!key && Date.now() - signingKeys.fetchedAt > KEY_REFETCH_MIN_MS) {
+    keys = await loadSigningKeys(true);
+    key = keys.get(header.kid);
+  }
+
+  if (!key) return { reason: "unknown-key" };
+
+  const signedData = new TextEncoder().encode(parts[0] + "." + parts[1]);
+  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedData);
+
+  if (!valid) return { reason: "signature" };
+
+  return {
+    identity: {
+      uid: payload.sub,
+      email: typeof payload.email === "string" ? payload.email : "",
+      emailVerified: payload.email_verified === true
+    }
+  };
+}
+
+async function authenticate(request, env) {
+  const header = request.headers.get("Authorization") || "";
+  const match = header.match(/^Bearer\s+(\S+)$/i);
+
+  if (!match || match[1].length > MAX_TOKEN_LENGTH) {
+    return { error: "Please sign in to use Splint.", status: 401 };
+  }
+
+  let result;
+  try {
+    result = await verifyFirebaseToken(match[1], env.FIREBASE_PROJECT_ID);
+  } catch (error) {
+    console.error("Could not check the sign-in token:", error);
+    return { error: "Could not check your sign-in. Try again.", status: 503 };
+  }
+
+  if (!result.identity) {
+    console.warn("Rejected sign-in token:", result.reason);
+    return { error: "Your session ended. Please sign in again.", status: 401 };
+  }
+
+  if (env.REQUIRE_VERIFIED_EMAIL === "true" && !result.identity.emailVerified) {
+    return { error: "Please verify your email first.", status: 403 };
+  }
+
+  return { identity: result.identity };
+}
+
+async function isRateLimited(request, env, identity) {
   if (!env.RATE_LIMITER) return false;
 
-  const key = request.headers.get("CF-Connecting-IP") || "unknown";
+  const key = identity
+    ? "uid:" + identity.uid
+    : "ip:" + (request.headers.get("CF-Connecting-IP") || "unknown");
 
   try {
     const result = await env.RATE_LIMITER.limit({ key: key });
@@ -160,7 +316,7 @@ function preflightResponse(origin) {
     headers: {
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
       "Access-Control-Max-Age": "86400",
       "Vary": "Origin"
     }
@@ -168,6 +324,12 @@ function preflightResponse(origin) {
 }
 
 async function readInput(request) {
+  const declaredLength = Number(request.headers.get("Content-Length"));
+
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_LENGTH) {
+    return { error: "Request is too large.", status: 413 };
+  }
+
   const raw = await request.text();
 
   if (raw.length > MAX_BODY_LENGTH) {
@@ -407,7 +569,19 @@ export default {
       return jsonResponse({ error: "Use POST." }, 405, origin);
     }
 
-    if (await isRateLimited(request, env)) {
+    let identity = null;
+
+    if (env.FIREBASE_PROJECT_ID) {
+      const authResult = await authenticate(request, env);
+
+      if (authResult.error) {
+        return jsonResponse({ error: authResult.error }, authResult.status, origin);
+      }
+
+      identity = authResult.identity;
+    }
+
+    if (await isRateLimited(request, env, identity)) {
       return jsonResponse({ error: "Too many requests. Wait a minute and try again." }, 429, origin);
     }
 
@@ -424,4 +598,3 @@ export default {
     return jsonResponse({ plan: result.plan }, 200, origin);
   }
 };
-            

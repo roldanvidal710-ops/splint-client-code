@@ -339,15 +339,14 @@ async function googleAccessToken(env) {
     return cachedToken.value;
   }
 
-  if (!env.FIREBASE_SERVICE_ACCOUNT) {
-    throw new Error("FIREBASE_SERVICE_ACCOUNT is not set");
+  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+    throw new Error("FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY is not set");
   }
 
-  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
-
-  if (!account.client_email || !account.private_key) {
-    throw new Error("Service account JSON is missing client_email or private_key");
-  }
+  const account = {
+    client_email: env.FIREBASE_CLIENT_EMAIL,
+    private_key: env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n")
+  };
 
   const header = base64UrlText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claims = base64UrlText(

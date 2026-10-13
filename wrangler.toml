@@ -10,10 +10,10 @@ enabled = true
 ALLOWED_ORIGINS = ""
 ALLOW_LOCALHOST = "true"
 GROQ_MODEL = "openai/gpt-oss-120b"
-DAILY_PLAN_LIMIT = "6"
-QUOTA_TIMEZONE = "Asia/Manila"
 FIREBASE_PROJECT_ID = "splint-app-ai"
 REQUIRE_VERIFIED_EMAIL = "true"
+DAILY_PLAN_LIMIT = "5"
+QUOTA_TIMEZONE = "Asia/Manila"
 
 [[ratelimits]]
 name = "RATE_LIMITER"

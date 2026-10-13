@@ -12,7 +12,14 @@ const KEY_REFETCH_MIN_MS = 60 * 1000;
 const TOKEN_LEEWAY_SECONDS = 60;
 const MAX_TOKEN_LENGTH = 4096;
 
+const FIRESTORE_BASE = "https://firestore.googleapis.com/v1";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
+const TOKEN_SKEW_SECONDS = 60;
+const MAX_WRITE_ATTEMPTS = 3;
+
 let signingKeys = { keys: new Map(), fetchedAt: 0 };
+let cachedToken = { value: "", expiresAt: 0 };
 
 const MODES = ["topic", "code"];
 const LEVELS = ["beginner", "intermediate", "advanced"];
@@ -281,6 +288,194 @@ async function authenticate(request, env) {
   }
 
   return { identity: result.identity };
+}
+
+function dailyLimit(env) {
+  const limit = Number(env.DAILY_PLAN_LIMIT);
+  return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+}
+
+function dayKey(env) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: env.QUOTA_TIMEZONE || "UTC",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
+}
+
+function usageDocumentPath(env, id) {
+  return "projects/" + env.FIREBASE_PROJECT_ID + "/databases/(default)/documents/usage/" + id;
+}
+
+function base64UrlFrom(bytes) {
+  let binary = "";
+  bytes.forEach(function (byte) {
+    binary += String.fromCharCode(byte);
+  });
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlText(text) {
+  return base64UrlFrom(new TextEncoder().encode(text));
+}
+
+function pemToBuffer(pem) {
+  const body = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----/g, "").replace(/\s+/g, "");
+  const binary = atob(body);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  return bytes.buffer;
+}
+
+async function googleAccessToken(env) {
+  const now = Math.floor(Date.now() / 1000);
+
+  if (cachedToken.value && cachedToken.expiresAt - TOKEN_SKEW_SECONDS > now) {
+    return cachedToken.value;
+  }
+
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    throw new Error("FIREBASE_SERVICE_ACCOUNT is not set");
+  }
+
+  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+
+  if (!account.client_email || !account.private_key) {
+    throw new Error("Service account JSON is missing client_email or private_key");
+  }
+
+  const header = base64UrlText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claims = base64UrlText(
+    JSON.stringify({
+      iss: account.client_email,
+      scope: DATASTORE_SCOPE,
+      aud: GOOGLE_TOKEN_URL,
+      iat: now,
+      exp: now + 3600
+    })
+  );
+
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToBuffer(account.private_key),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(header + "." + claims)
+  );
+
+  const response = await fetch(GOOGLE_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: header + "." + claims + "." + base64UrlFrom(new Uint8Array(signature))
+    })
+  });
+
+  if (!response.ok) {
+    throw new Error("Token request failed with status " + response.status);
+  }
+
+  const data = await response.json();
+  cachedToken = { value: data.access_token, expiresAt: now + Number(data.expires_in || 3600) };
+  return cachedToken.value;
+}
+
+async function readUsage(env, token, id) {
+  const response = await fetch(FIRESTORE_BASE + "/" + usageDocumentPath(env, id), {
+    headers: { Authorization: "Bearer " + token }
+  });
+
+  if (response.status === 404) {
+    return { count: 0, updateTime: null };
+  }
+
+  if (!response.ok) {
+    throw new Error("Usage read failed with status " + response.status);
+  }
+
+  const document = await response.json();
+  const count = Number(document.fields && document.fields.count && document.fields.count.integerValue) || 0;
+
+  return { count: count, updateTime: document.updateTime || null };
+}
+
+async function writeUsage(env, token, id, uid, day, count, previousUpdateTime) {
+  const precondition = previousUpdateTime ? { updateTime: previousUpdateTime } : { exists: false };
+
+  return fetch(FIRESTORE_BASE + "/projects/" + env.FIREBASE_PROJECT_ID + "/databases/(default)/documents:commit", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: usageDocumentPath(env, id),
+            fields: {
+              uid: { stringValue: uid },
+              day: { stringValue: day },
+              count: { integerValue: String(count) },
+              updatedAt: { timestampValue: new Date().toISOString() }
+            }
+          },
+          currentDocument: precondition
+        }
+      ]
+    })
+  });
+}
+
+async function getUsage(env, uid) {
+  const limit = dailyLimit(env);
+  if (limit === 0) return null;
+
+  const day = dayKey(env);
+  const token = await googleAccessToken(env);
+  const usage = await readUsage(env, token, uid + "_" + day);
+
+  return { used: usage.count, limit: limit };
+}
+
+async function recordPlan(env, uid) {
+  const limit = dailyLimit(env);
+  if (limit === 0) return null;
+
+  const day = dayKey(env);
+  const id = uid + "_" + day;
+
+  try {
+    const token = await googleAccessToken(env);
+
+    for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt += 1) {
+      const usage = await readUsage(env, token, id);
+      const next = usage.count + 1;
+      const response = await writeUsage(env, token, id, uid, day, next, usage.updateTime);
+
+      if (response.ok) {
+        return { used: next, limit: limit };
+      }
+    }
+
+    console.error("Could not record usage after retries:", id);
+  } catch (error) {
+    console.error("Usage record failed:", error);
+  }
+
+  return null;
 }
 
 async function isRateLimited(request, env, identity) {
@@ -585,6 +780,25 @@ export default {
       return jsonResponse({ error: "Too many requests. Wait a minute and try again." }, 429, origin);
     }
 
+    if (identity) {
+      let usage = null;
+
+      try {
+        usage = await getUsage(env, identity.uid);
+      } catch (error) {
+        console.error("Usage check failed:", error);
+        return jsonResponse({ error: "Could not check your daily limit. Try again." }, 503, origin);
+      }
+
+      if (usage && usage.used >= usage.limit) {
+        return jsonResponse(
+          { error: "You have used all " + usage.limit + " plans for today. Come back tomorrow.", code: "daily_limit" },
+          429,
+          origin
+        );
+      }
+    }
+
     const parsed = await readInput(request);
     if (parsed.error) {
       return jsonResponse({ error: parsed.error }, parsed.status, origin);
@@ -595,6 +809,7 @@ export default {
       return jsonResponse({ error: result.error }, result.status, origin);
     }
 
-    return jsonResponse({ plan: result.plan }, 200, origin);
+    const usage = identity ? await recordPlan(env, identity.uid) : null;
+    return jsonResponse({ plan: result.plan, usage: usage }, 200, origin);
   }
 };

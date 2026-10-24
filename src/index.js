@@ -746,8 +746,7 @@ async function createPlan(input, mode, level, depth, env) {
   return result.plan ? { plan: result.plan } : { error: result.error, status: result.status };
 }
 
-export default {
-  async fetch(request, env) {
+async function routeRequest(request, env) {
     const origin = request.headers.get("Origin");
 
     if (!isOriginAllowed(origin, env)) {
@@ -757,6 +756,20 @@ export default {
 
     if (request.method === "OPTIONS") {
       return preflightResponse(origin);
+    }
+
+    if (request.method === "GET") {
+      return jsonResponse(
+        {
+          ok: true,
+          originReceived: origin,
+          groqKeySet: Boolean(env.GROQ_API_KEY),
+          firebaseProjectSet: Boolean(env.FIREBASE_PROJECT_ID),
+          firebaseKeysSet: Boolean(env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY)
+        },
+        200,
+        origin
+      );
     }
 
     if (request.method !== "POST") {
@@ -810,5 +823,20 @@ export default {
 
     const usage = identity ? await recordPlan(env, identity.uid) : null;
     return jsonResponse({ plan: result.plan, usage: usage }, 200, origin);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await routeRequest(request, env);
+    } catch (error) {
+      console.error("Unhandled error:", error);
+      const origin = request.headers.get("Origin");
+      return jsonResponse(
+        { error: "The server hit an unexpected error. Try again." },
+        500,
+        isOriginAllowed(origin, env) ? origin : null
+      );
+    }
   }
 };

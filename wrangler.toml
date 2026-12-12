@@ -8,7 +8,7 @@ preview_urls = false
 enabled = true
 
 [vars]
-ALLOWED_ORIGINS = "https://splintai.netlify.app"
+ALLOWED_ORIGINS = "https://draftai-service.netlify.app"
 ALLOW_LOCALHOST = "true"
 GROQ_MODEL = "openai/gpt-oss-120b"
 FIREBASE_PROJECT_ID = "splint-app-ai"
